@@ -31,13 +31,110 @@ CREATE TABLE IF NOT EXISTS tasks(id BIGSERIAL PRIMARY KEY,name TEXT NOT NULL,url
 CREATE TABLE IF NOT EXISTS task_claims(id BIGSERIAL PRIMARY KEY,user_id BIGINT REFERENCES users(id),task_id BIGINT REFERENCES tasks(id),claimed_at TIMESTAMPTZ DEFAULT NOW(),UNIQUE(user_id,task_id));
 CREATE TABLE IF NOT EXISTS withdrawals(id BIGSERIAL PRIMARY KEY,user_id BIGINT REFERENCES users(id),amount BIGINT NOT NULL,address TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TIMESTAMPTZ DEFAULT NOW(),updated_at TIMESTAMPTZ DEFAULT NOW(),admin_note TEXT);
 CREATE TABLE IF NOT EXISTS admin_logs(id BIGSERIAL PRIMARY KEY,action TEXT NOT NULL,details JSONB,created_at TIMESTAMPTZ DEFAULT NOW());
-CREATE INDEX IF NOT EXISTS users_telegram_idx ON users(telegram_id);CREATE INDEX IF NOT EXISTS withdrawals_status_idx ON withdrawals(status);`)}
-function verifyTelegram(initData){if(!BOT_TOKEN||!initData)throw Object.assign(new Error('Open this Mini App from Telegram.'),{status:401});const p=new URLSearchParams(initData);const hash=p.get('hash');if(!hash)throw Object.assign(new Error('Invalid Telegram session.'),{status:401});p.delete('hash');const data=[...p.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${k}=${v}`).join('\n');const secret=crypto.createHmac('sha256','WebAppData').update(BOT_TOKEN).digest();const check=crypto.createHmac('sha256',secret).update(data).digest('hex');if(!crypto.timingSafeEqual(Buffer.from(check),Buffer.from(hash)))throw Object.assign(new Error('Telegram authentication failed.'),{status:401});const authDate=Number(p.get('auth_date')||0);if(!authDate||Date.now()/1000-authDate>86400)throw Object.assign(new Error('Telegram session expired. Reopen the app.'),{status:401});const u=JSON.parse(p.get('user')||'{}');if(!u.id)throw Object.assign(new Error('Telegram user missing.'),{status:401});return u}
-async function auth(req,res,next){try{const u=verifyTelegram(req.headers['x-telegram-init-data']);let r=await pool.query('SELECT * FROM users WHERE telegram_id=$1',[String(u.id)]);if(!r.rowCount){let publicId;do{publicId=randomId()}while((await pool.query('SELECT 1 FROM users WHERE public_id=$1',[publicId])).rowCount);r=await pool.query('INSERT INTO users(telegram_id,public_id,telegram_name) VALUES($1,$2,$3) ON CONFLICT(telegram_id) DO UPDATE SET last_seen=NOW() RETURNING *',[String(u.id),publicId,[u.first_name,u.last_name].filter(Boolean).join(' ')]);}if(r.rows[0].banned)throw Object.assign(new Error('This account is blocked.'),{status:403});req.user=r.rows[0];req.telegram=u;next()}catch(e){res.status(e.status||401).json({error:e.message})}}
+CREATE INDEX IF NOT EXISTS users_telegram_idx ON users(telegram_id);CREATE INDEX IF NOT EXISTS withdrawals_status_idx ON withdrawals(status);`);
+  // Upgrade older databases in-place. CREATE TABLE IF NOT EXISTS does not add columns to existing tables.
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS public_id TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_name TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS balance BIGINT NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS taps INT NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS ad_rounds INT NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS cooldown_until TIMESTAMPTZ;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS referrer_id BIGINT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_awarded BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    UPDATE users SET public_id=upper(substr(md5(random()::text || clock_timestamp()::text),1,12)) WHERE public_id IS NULL OR public_id='';
+    ALTER TABLE users ALTER COLUMN public_id SET NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS users_public_id_unique_idx ON users(public_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS users_telegram_unique_idx ON users(telegram_id);
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS user_id BIGINT;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS nonce TEXT;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'started';
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+    CREATE UNIQUE INDEX IF NOT EXISTS ads_nonce_unique_idx ON ads(nonce);
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS url TEXT;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reward BIGINT;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+    ALTER TABLE task_claims ADD COLUMN IF NOT EXISTS user_id BIGINT;
+    ALTER TABLE task_claims ADD COLUMN IF NOT EXISTS task_id BIGINT;
+    ALTER TABLE task_claims ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ DEFAULT NOW();
+    CREATE UNIQUE INDEX IF NOT EXISTS task_claims_user_task_unique_idx ON task_claims(user_id,task_id);
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS user_id BIGINT;
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS amount BIGINT;
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS address TEXT;
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS admin_note TEXT;
+    CREATE INDEX IF NOT EXISTS withdrawals_status_idx ON withdrawals(status);
+    ALTER TABLE admin_logs ADD COLUMN IF NOT EXISTS action TEXT;
+    ALTER TABLE admin_logs ADD COLUMN IF NOT EXISTS details JSONB;
+    ALTER TABLE admin_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+  `);
+}
+function verifyTelegram(initData){
+  if(!BOT_TOKEN) throw Object.assign(new Error('Server BOT_TOKEN is not configured.'),{status:503});
+  if(!initData) throw Object.assign(new Error('Telegram session data is missing. Open the Mini App from the bot.'),{status:401});
+  const p=new URLSearchParams(initData);
+  const hash=p.get('hash')||'';
+  if(!/^[a-f0-9]{64}$/i.test(hash)) throw Object.assign(new Error('Invalid Telegram session signature.'),{status:401});
+  p.delete('hash');
+  const data=[...p.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${k}=${v}`).join('\n');
+  const secret=crypto.createHmac('sha256','WebAppData').update(BOT_TOKEN).digest();
+  const check=crypto.createHmac('sha256',secret).update(data).digest();
+  const supplied=Buffer.from(hash,'hex');
+  if(supplied.length!==check.length||!crypto.timingSafeEqual(check,supplied)) throw Object.assign(new Error('Telegram authentication failed. Confirm that Render BOT_TOKEN belongs to the same bot that hosts this Mini App.'),{status:401});
+  const authDate=Number(p.get('auth_date')||0);
+  if(!authDate||Date.now()/1000-authDate>86400) throw Object.assign(new Error('Telegram session expired. Close and reopen the Mini App.'),{status:401});
+  let u;
+  try{u=JSON.parse(p.get('user')||'{}')}catch{throw Object.assign(new Error('Telegram user data is invalid.'),{status:401})}
+  if(!u.id) throw Object.assign(new Error('Telegram user data is missing.'),{status:401});
+  return u;
+}
+async function auth(req,res,next){
+  try{
+    const telegramUser=verifyTelegram(req.headers['x-telegram-init-data']);
+    let r=await pool.query('SELECT * FROM users WHERE telegram_id=$1',[String(telegramUser.id)]);
+    if(!r.rowCount){
+      let publicId;
+      do{publicId=randomId()}while((await pool.query('SELECT 1 FROM users WHERE public_id=$1',[publicId])).rowCount);
+      r=await pool.query(
+        'INSERT INTO users(telegram_id,public_id,telegram_name) VALUES($1,$2,$3) ON CONFLICT(telegram_id) DO UPDATE SET last_seen=NOW() RETURNING *',
+        [String(telegramUser.id),publicId,[telegramUser.first_name,telegramUser.last_name].filter(Boolean).join(' ')]
+      );
+    }else{
+      await pool.query('UPDATE users SET last_seen=NOW() WHERE id=$1',[r.rows[0].id]);
+    }
+    if(r.rows[0].banned) throw Object.assign(new Error('This account is blocked.'),{status:403});
+    req.user=r.rows[0];
+    req.telegram=telegramUser;
+    return next();
+  }catch(e){
+    if(e.status) return res.status(e.status).json({error:e.message});
+    console.error('Authentication/database error:',e);
+    return res.status(500).json({error:'Server database error during authentication. Check the Render database connection and migrations.'});
+  }
+}
 function adminAuth(req,res,next){try{const h=req.headers.authorization||'';const t=h.startsWith('Bearer ')?h.slice(7):'';const d=jwt.verify(t,JWT_SECRET);if(d.role!=='admin'||String(d.id)!==ADMIN_ID)throw Error();next()}catch{res.status(401).json({error:'Admin login required.'})}}
 async function log(action,details){await pool.query('INSERT INTO admin_logs(action,details) VALUES($1,$2)',[action,details||{}])}
-app.get('/health',(req,res)=>res.json({ok:true,service:'SHIBA INU Reward API'}));
-app.post('/api/bootstrap',auth,async(req,res)=>{try{const u=req.user;const client=await pool.connect();try{await client.query('BEGIN');let user=(await client.query('SELECT * FROM users WHERE id=$1 FOR UPDATE',[u.id])).rows[0];const start=String(req.body.startParam||'');const refId=start.startsWith('ref_')?start.slice(4):'';if(!user.referrer_id&&!user.referral_awarded&&refId){const rr=await client.query('SELECT id FROM users WHERE public_id=$1',[refId]);if(rr.rowCount&&String(rr.rows[0].id)!==String(user.id)){await client.query('UPDATE users SET referrer_id=$1 WHERE id=$2',[rr.rows[0].id,user.id]);user.referrer_id=rr.rows[0].id;}}if(!user.referral_awarded&&user.referrer_id&&String(user.referrer_id)!==String(user.id)){await client.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[REF_REWARD,user.referrer_id]);await client.query('UPDATE users SET referral_awarded=TRUE WHERE id=$1',[user.id]);}await client.query('UPDATE users SET last_seen=NOW() WHERE id=$1',[u.id]);await client.query('COMMIT');user=(await client.query('SELECT * FROM users WHERE id=$1',[u.id])).rows[0];}catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}const c=await pool.query('SELECT COUNT(*)::int n FROM users WHERE referrer_id=$1 AND referral_awarded=TRUE',[u.id]);res.json({user:{publicId:user.public_id},state:{balance:user.balance,taps:user.taps,adRounds:user.ad_rounds,cooldownUntil:user.cooldown_until},referralCount:c.rows[0].n,referralLink:`https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=ref_${user.public_id}`})}catch(e){res.status(500).json({error:'Could not initialize account.'})}});
+app.get('/health',async(req,res)=>{
+  let databaseConnected=false;
+  try{await pool.query('SELECT 1');databaseConnected=true}catch(e){console.error('Health check database error:',e.message)}
+  res.status(databaseConnected?200:503).json({
+    ok:databaseConnected,
+    service:'SHIBA INU Reward API',
+    databaseConfigured:!!process.env.DATABASE_URL,
+    databaseConnected,
+    botTokenConfigured:!!BOT_TOKEN,
+    botUsername:BOT_USERNAME,
+    miniAppShortName:MINI_APP_SHORT_NAME
+  });
+});
+app.post('/api/bootstrap',auth,async(req,res)=>{try{const u=req.user;const client=await pool.connect();try{await client.query('BEGIN');let user=(await client.query('SELECT * FROM users WHERE id=$1 FOR UPDATE',[u.id])).rows[0];const start=String(req.body.startParam||'');const refId=start.startsWith('ref_')?start.slice(4):'';if(!user.referrer_id&&!user.referral_awarded&&refId){const rr=await client.query('SELECT id FROM users WHERE public_id=$1',[refId]);if(rr.rowCount&&String(rr.rows[0].id)!==String(user.id)){await client.query('UPDATE users SET referrer_id=$1 WHERE id=$2',[rr.rows[0].id,user.id]);user.referrer_id=rr.rows[0].id;}}if(!user.referral_awarded&&user.referrer_id&&String(user.referrer_id)!==String(user.id)){await client.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[REF_REWARD,user.referrer_id]);await client.query('UPDATE users SET referral_awarded=TRUE WHERE id=$1',[user.id]);}await client.query('UPDATE users SET last_seen=NOW() WHERE id=$1',[u.id]);await client.query('COMMIT');user=(await client.query('SELECT * FROM users WHERE id=$1',[u.id])).rows[0];}catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}const c=await pool.query('SELECT COUNT(*)::int n FROM users WHERE referrer_id=$1 AND referral_awarded=TRUE',[u.id]);res.json({user:{publicId:user.public_id},state:{balance:user.balance,taps:user.taps,adRounds:user.ad_rounds,cooldownUntil:user.cooldown_until},referralCount:c.rows[0].n,referralLink:`https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=ref_${user.public_id}`})}catch(e){console.error('Bootstrap/account initialization failed:',e);res.status(500).json({error:'Account initialization failed. Check the Render database schema and server logs.'})}});
 app.post('/api/tap',auth,async(req,res)=>{const c=await pool.connect();try{await c.query('BEGIN');const r=await c.query('SELECT * FROM users WHERE id=$1 FOR UPDATE',[req.user.id]);const u=r.rows[0];if(u.cooldown_until&&new Date(u.cooldown_until)>new Date())throw Object.assign(new Error('5-minute cooldown is active.'),{status:429});if(u.taps>=TAP_LIMIT)throw Object.assign(new Error('Tap limit reached. Watch an ad.'),{status:429});const n=await c.query('UPDATE users SET balance=balance+1,taps=taps+1 WHERE id=$1 RETURNING balance,taps,ad_rounds,cooldown_until',[u.id]);await c.query('COMMIT');res.json({state:{balance:n.rows[0].balance,taps:n.rows[0].taps,adRounds:n.rows[0].ad_rounds,cooldownUntil:n.rows[0].cooldown_until}})}catch(e){await c.query('ROLLBACK');res.status(e.status||500).json({error:e.message||'Tap failed'})}finally{c.release()}});
 app.post('/api/ads/start',auth,async(req,res)=>{const u=(await pool.query('SELECT taps,cooldown_until FROM users WHERE id=$1',[req.user.id])).rows[0];if(u.taps<TAP_LIMIT)return res.status(400).json({error:'Complete 100 taps before watching an ad.'});if(u.cooldown_until&&new Date(u.cooldown_until)>new Date())return res.status(429).json({error:'Cooldown active.'});const nonce=crypto.randomBytes(24).toString('hex');await pool.query('INSERT INTO ads(user_id,nonce) VALUES($1,$2)',[req.user.id,nonce]);res.json({nonce})});
 // NOTE: AdsGram SDK completion is reported by the client. For production-grade reward security,
@@ -45,7 +142,7 @@ app.post('/api/ads/start',auth,async(req,res)=>{const u=(await pool.query('SELEC
 app.post('/api/ads/complete',auth,async(req,res)=>{const {nonce}=req.body||{};const c=await pool.connect();try{await c.query('BEGIN');const a=await c.query("SELECT * FROM ads WHERE nonce=$1 AND user_id=$2 AND status='started' AND created_at>NOW()-INTERVAL '15 minutes' FOR UPDATE",[nonce,req.user.id]);if(!a.rowCount)throw Object.assign(new Error('Ad session invalid or expired.'),{status:400});const u=(await c.query('SELECT * FROM users WHERE id=$1 FOR UPDATE',[req.user.id])).rows[0];if(u.taps<TAP_LIMIT)throw Object.assign(new Error('Tap requirement not met.'),{status:400});let rounds=u.ad_rounds+1,cool=null;if(rounds>=COOLDOWN_ROUNDS){rounds=0;cool=new Date(Date.now()+COOLDOWN_MS)}const r=await c.query('UPDATE users SET taps=0,ad_rounds=$1,cooldown_until=$2 WHERE id=$3 RETURNING balance,taps,ad_rounds,cooldown_until',[rounds,cool,req.user.id]);await c.query("UPDATE ads SET status='completed',completed_at=NOW() WHERE id=$1",[a.rows[0].id]);await c.query('COMMIT');res.json({state:{balance:r.rows[0].balance,taps:r.rows[0].taps,adRounds:r.rows[0].ad_rounds,cooldownUntil:r.rows[0].cooldown_until}})}catch(e){await c.query('ROLLBACK');res.status(e.status||500).json({error:e.message||'Ad completion failed'})}finally{c.release()}});
 app.get('/api/tasks',auth,async(req,res)=>{const r=await pool.query('SELECT t.id,t.name,t.url,t.reward,EXISTS(SELECT 1 FROM task_claims c WHERE c.task_id=t.id AND c.user_id=$1) claimed FROM tasks t WHERE active=TRUE ORDER BY id DESC',[req.user.id]);res.json({tasks:r.rows})});
 app.post('/api/tasks/:id/claim',auth,async(req,res)=>{const c=await pool.connect();try{await c.query('BEGIN');const t=await c.query('SELECT * FROM tasks WHERE id=$1 AND active=TRUE',[req.params.id]);if(!t.rowCount)throw Object.assign(new Error('Task not found.'),{status:404});await c.query('INSERT INTO task_claims(user_id,task_id) VALUES($1,$2)',[req.user.id,t.rows[0].id]);const r=await c.query('UPDATE users SET balance=balance+$1 WHERE id=$2 RETURNING balance',[t.rows[0].reward,req.user.id]);await c.query('COMMIT');res.json({balance:r.rows[0].balance})}catch(e){await c.query('ROLLBACK');res.status(e.code==='23505'?409:e.status||500).json({error:e.code==='23505'?'Task already claimed.':e.message})}finally{c.release()}});
-app.get('/api/profile',auth,async(req,res)=>{const u=(await pool.query('SELECT * FROM users WHERE id=$1',[req.user.id])).rows[0];const c=await pool.query('SELECT COUNT(*)::int n FROM users WHERE referrer_id=$1 AND referral_awarded=TRUE',[u.id]);res.json({user:{publicId:u.public_id},balance:u.balance,referralCount:c.rows[0].n,referralLink:`https://t.me/${BOT_USERNAME}?startapp=ref_${u.public_id}`})});
+app.get('/api/profile',auth,async(req,res)=>{const u=(await pool.query('SELECT * FROM users WHERE id=$1',[req.user.id])).rows[0];const c=await pool.query('SELECT COUNT(*)::int n FROM users WHERE referrer_id=$1 AND referral_awarded=TRUE',[u.id]);res.json({user:{publicId:u.public_id},balance:u.balance,referralCount:c.rows[0].n,referralLink:`https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=ref_${u.public_id}`})});
 app.post('/api/withdrawals',auth,async(req,res)=>{const address=String(req.body.address||'').trim(),amount=Number(req.body.amount);if(!/^0x[a-fA-F0-9]{40}$/.test(address))return res.status(400).json({error:'Enter a valid BEP20 address.'});if(!Number.isSafeInteger(amount)||amount<MIN_WITHDRAWAL)return res.status(400).json({error:`Minimum withdrawal is ${MIN_WITHDRAWAL} SHIBA.`});const c=await pool.connect();try{await c.query('BEGIN');const u=(await c.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[req.user.id])).rows[0];if(Number(u.balance)<amount)throw Object.assign(new Error('Insufficient SHIBA balance.'),{status:400});await c.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[amount,req.user.id]);await c.query('INSERT INTO withdrawals(user_id,amount,address) VALUES($1,$2,$3)',[req.user.id,amount,address]);await c.query('COMMIT');const b=(await pool.query('SELECT balance FROM users WHERE id=$1',[req.user.id])).rows[0].balance;res.json({balance:b})}catch(e){await c.query('ROLLBACK');res.status(e.status||500).json({error:e.message})}finally{c.release()}});
 app.get('/api/withdrawals',auth,async(req,res)=>{const r=await pool.query('SELECT id,amount,address,status,created_at "createdAt" FROM withdrawals WHERE user_id=$1 ORDER BY id DESC',[req.user.id]);res.json({withdrawals:r.rows})});
 app.post('/api/admin/login',async(req,res)=>{if(!ADMIN_ID||!ADMIN_PASSWORD||!JWT_SECRET)return res.status(500).json({error:'Admin environment is not configured.'});const id=String(req.body.telegramId||ADMIN_ID);const supplied=crypto.createHash('sha256').update(String(req.body.password||'')).digest();const expected=crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();if(id!==ADMIN_ID||!crypto.timingSafeEqual(supplied,expected))return res.status(401).json({error:'Invalid admin credentials.'});res.json({token:jwt.sign({role:'admin',id:ADMIN_ID},JWT_SECRET,{expiresIn:'12h'})})});
@@ -60,4 +157,9 @@ let offset=0;async function botPoll(){if(!BOT_TOKEN)return;try{const r=await fet
 app.use(express.static(path.join(__dirname)));
 app.get('/admin',(req,res)=>res.sendFile(path.join(__dirname,'index.html')));app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'index.html')));
 app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:'Internal server error.'})});
-initDb().then(()=>{app.listen(PORT,()=>console.log(`SHIBA API listening on ${PORT}`));botPoll()}).catch(e=>{console.error('Database initialization failed:',e);process.exit(1)});
+initDb().then(()=>{
+  app.listen(PORT,()=>console.log(`SHIBA API listening on ${PORT}`));
+  if(!BOT_TOKEN) console.error('CONFIG ERROR: BOT_TOKEN is missing in Render environment.');
+  if(!process.env.DATABASE_URL) console.error('CONFIG ERROR: DATABASE_URL is missing in Render environment.');
+  botPoll();
+}).catch(e=>{console.error('Database initialization/migration failed:',e);process.exit(1)});
