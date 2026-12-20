@@ -1,7 +1,26 @@
 'use strict';
 require('dotenv').config();
 const express=require('express');const {Pool}=require('pg');const crypto=require('crypto');const jwt=require('jsonwebtoken');const helmet=require('helmet');const rateLimit=require('express-rate-limit');const path=require('path');
-const app=express();app.use(helmet({contentSecurityPolicy:false}));app.use(express.json({limit:'1mb'}));app.use(rateLimit({windowMs:60_000,max:180,standardHeaders:true,legacyHeaders:false}));
+const app=express();
+// Allow the GitHub Pages frontend to call this Render API.
+const allowedOrigins=new Set([
+  'https://dhrutivirani907-blip.github.io',
+  'https://gram-invest.onrender.com'
+]);
+app.use((req,res,next)=>{
+  const origin=req.headers.origin;
+  if(origin&&allowedOrigins.has(origin)){
+    res.setHeader('Access-Control-Allow-Origin',origin);
+    res.setHeader('Vary','Origin');
+    res.setHeader('Access-Control-Allow-Methods','GET,POST,PATCH,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers','Content-Type,Authorization,X-Telegram-Init-Data');
+  }
+  if(req.method==='OPTIONS') return res.sendStatus(204);
+  next();
+});
+app.use(helmet({contentSecurityPolicy:false}));
+app.use(express.json({limit:'1mb'}));
+app.use(rateLimit({windowMs:60_000,max:180,standardHeaders:true,legacyHeaders:false}));
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_SSL==='false'?false:{rejectUnauthorized:false}});
 const PORT=process.env.PORT||3000, BOT_TOKEN=process.env.BOT_TOKEN||'', BOT_USERNAME=(process.env.BOT_USERNAME||'ShibaInuRewardHubBot').replace(/^@/,''), MINI_APP_SHORT_NAME=process.env.MINI_APP_SHORT_NAME||'myapp', ADMIN_ID=String(process.env.ADMIN_ID||''), ADMIN_PASSWORD=process.env.ADMIN_PASSWORD||'', JWT_SECRET=process.env.JWT_SECRET||'';
 const REF_REWARD=500,MIN_WITHDRAWAL=5000,TAP_LIMIT=100,COOLDOWN_ROUNDS=10,COOLDOWN_MS=5*60*1000;
