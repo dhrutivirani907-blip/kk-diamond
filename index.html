@@ -43,7 +43,7 @@ function render(){
   $('balance').textContent=balance.toLocaleString()+' SHIBA';
   $('profileBalance').textContent=balance.toLocaleString();
   $('tapCount').textContent=taps+'/70';
-  $('tapFill').style.width=taps+'%';
+  $('tapFill').style.width=Math.min(100,(taps/70)*100)+'%';
   $('roundCount').textContent=rounds+'/10';
   $('rounds').innerHTML=Array.from({length:10},(_,i)=>`<div class="round ${i<rounds?'done':''}"></div>`).join('');
   $('watchAdBtn').classList.toggle('hidden',taps<70);
