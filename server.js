@@ -23,7 +23,7 @@ app.use(express.json({limit:'1mb'}));
 app.use(rateLimit({windowMs:60_000,max:180,standardHeaders:true,legacyHeaders:false}));
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_SSL==='false'?false:{rejectUnauthorized:false}});
 const PORT=process.env.PORT||3000, BOT_TOKEN=process.env.BOT_TOKEN||'', BOT_USERNAME=(process.env.BOT_USERNAME||'ShibaInuRewardHubBot').replace(/^@/,''), MINI_APP_SHORT_NAME=process.env.MINI_APP_SHORT_NAME||'myapp', ADMIN_ID=String(process.env.ADMIN_ID||''), ADMIN_PASSWORD=process.env.ADMIN_PASSWORD||'', JWT_SECRET=process.env.JWT_SECRET||'';
-const REF_REWARD=500,MIN_WITHDRAWAL=5000,TAP_LIMIT=50,ADSGRAM_REWARD=200,ADSGRAM_DAILY_LIMIT=10;
+const REF_REWARD=500,MIN_WITHDRAWAL=5000,TAP_LIMIT=50,ADSGRAM_REWARD=100,ADSGRAM_DAILY_LIMIT=10;
 function randomId(){return crypto.randomBytes(8).toString('hex').toUpperCase().slice(0,12)}
 async function initDb(){await pool.query(`CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,telegram_id TEXT UNIQUE NOT NULL,public_id TEXT UNIQUE NOT NULL,telegram_name TEXT,balance BIGINT NOT NULL DEFAULT 0,taps INT NOT NULL DEFAULT 0,ad_rounds INT NOT NULL DEFAULT 0,cooldown_until TIMESTAMPTZ,referrer_id BIGINT REFERENCES users(id),referral_awarded BOOLEAN NOT NULL DEFAULT FALSE,banned BOOLEAN NOT NULL DEFAULT FALSE,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW());
 CREATE TABLE IF NOT EXISTS ads(id BIGSERIAL PRIMARY KEY,user_id BIGINT REFERENCES users(id),nonce TEXT UNIQUE NOT NULL,status TEXT NOT NULL DEFAULT 'started',created_at TIMESTAMPTZ DEFAULT NOW(),completed_at TIMESTAMPTZ,provider TEXT NOT NULL DEFAULT 'monetag');
