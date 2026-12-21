@@ -19,7 +19,7 @@ app.use((req,res,next)=>{
   next();
 });
 app.use(helmet({contentSecurityPolicy:false}));
-app.use(express.json({limit:'12mb'}));
+app.use(express.json({limit:'15mb'}));
 app.use(rateLimit({windowMs:60_000,max:180,standardHeaders:true,legacyHeaders:false}));
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_SSL==='false'?false:{rejectUnauthorized:false}});
 const PORT=process.env.PORT||3000, BOT_TOKEN=process.env.BOT_TOKEN||'', BOT_USERNAME=(process.env.BOT_USERNAME||'ShibaInuRewardHubBot').replace(/^@/,''), MINI_APP_SHORT_NAME=process.env.MINI_APP_SHORT_NAME||'myapp', ADMIN_ID=String(process.env.ADMIN_ID||''), ADMIN_PASSWORD=process.env.ADMIN_PASSWORD||'', JWT_SECRET=process.env.JWT_SECRET||'';
@@ -163,9 +163,81 @@ app.get('/api/admin/overview',adminAuth,async(req,res)=>{const q=async(sql)=>(aw
 app.patch('/api/admin/withdrawals/:id',adminAuth,async(req,res)=>{const status=req.body.status;if(!['completed','rejected'].includes(status))return res.status(400).json({error:'Status must be completed or rejected.'});const c=await pool.connect();try{await c.query('BEGIN');const r=await c.query('SELECT * FROM withdrawals WHERE id=$1 FOR UPDATE',[req.params.id]);if(!r.rowCount)throw Object.assign(new Error('Request not found.'),{status:404});if(r.rows[0].status!=='pending')throw Object.assign(new Error('Request already processed.'),{status:409});if(status==='rejected')await c.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[r.rows[0].amount,r.rows[0].user_id]);await c.query('UPDATE withdrawals SET status=$1,updated_at=NOW() WHERE id=$2',[status,req.params.id]);await c.query('COMMIT');await log('withdrawal_status',{withdrawalId:req.params.id,status});res.json({ok:true})}catch(e){await c.query('ROLLBACK');res.status(e.status||500).json({error:e.message})}finally{c.release()}});
 app.post('/api/admin/tasks',adminAuth,async(req,res)=>{const name=String(req.body.name||'').trim(),url=String(req.body.url||''),reward=Number(req.body.reward);try{const u=new URL(url);if(!['https:','http:'].includes(u.protocol))throw Error()}catch{return res.status(400).json({error:'Enter a valid task URL.'})}if(!name||!Number.isSafeInteger(reward)||reward<1)return res.status(400).json({error:'Task name and positive reward required.'});const r=await pool.query('INSERT INTO tasks(name,url,reward) VALUES($1,$2,$3) RETURNING id',[name,url,reward]);await log('task_created',{id:r.rows[0].id,name,reward});res.json({ok:true,id:r.rows[0].id})});
 app.patch('/api/admin/users/:publicId',adminAuth,async(req,res)=>{const r=await pool.query('UPDATE users SET banned=$1 WHERE public_id=$2 RETURNING id',[!!req.body.banned,req.params.publicId]);if(!r.rowCount)return res.status(404).json({error:'User not found.'});await log('user_ban',{publicId:req.params.publicId,banned:!!req.body.banned});res.json({ok:true})});
-async function telegramSend(chatId,text){const r=await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:chatId,text,parse_mode:'HTML',disable_web_page_preview:true})});return r.json()}
-async function telegramSendPhoto(chatId,message,imageBuffer,imageMime,imageName){const form=new FormData();form.append('chat_id',String(chatId));form.append('photo',new Blob([imageBuffer],{type:imageMime}),imageName||'broadcast-image');if(message.length<=1024&&message)form.append('caption',message);if(message.length<=1024&&message)form.append('parse_mode','HTML');const r=await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendPhoto`,{method:'POST',body:form});const photoResult=await r.json();if(!photoResult.ok)return photoResult;if(message.length>1024){const textResult=await telegramSend(chatId,message);if(!textResult.ok)return textResult}return photoResult}
-app.post('/api/admin/broadcast',adminAuth,async(req,res)=>{const message=String(req.body.message||'').trim(),imageBase64=String(req.body.imageBase64||''),imageMime=String(req.body.imageMime||''),imageName=String(req.body.imageName||'broadcast-image');if(!message&&!imageBase64)return res.status(400).json({error:'Enter a message or select an image.'});if(message.length>4000)return res.status(400).json({error:'Message must be 1-4000 characters.'});if(!BOT_TOKEN)return res.status(500).json({error:'BOT_TOKEN is missing.'});let imageBuffer=null;if(imageBase64){if(!['image/jpeg','image/png','image/webp'].includes(imageMime))return res.status(400).json({error:'Only JPG, PNG or WEBP images are supported.'});try{imageBuffer=Buffer.from(imageBase64,'base64')}catch{return res.status(400).json({error:'Invalid image upload.'})}if(!imageBuffer.length||imageBuffer.length>9*1024*1024)return res.status(400).json({error:'Image must be smaller than 9 MB.'})}const users=await pool.query('SELECT telegram_id FROM users WHERE banned=FALSE');let sent=0,failed=0;for(const u of users.rows){try{const r=imageBuffer?await telegramSendPhoto(u.telegram_id,message,imageBuffer,imageMime,imageName):await telegramSend(u.telegram_id,message);if(r.ok)sent++;else failed++;}catch{failed++}await new Promise(r=>setTimeout(r,35))}await log('broadcast',{sent,failed,total:users.rowCount,withImage:!!imageBuffer});res.json({sent,failed,total:users.rowCount})});
+
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function telegramRequest(method,body,isForm=false){
+  for(let attempt=0;attempt<5;attempt++){
+    await sleep(50);
+    const response=await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`,{
+      method:'POST',
+      headers:isForm?undefined:{'content-type':'application/json'},
+      body:isForm?body:JSON.stringify(body)
+    });
+    const data=await response.json().catch(()=>({ok:false,description:'Telegram returned an unreadable response.'}));
+    if(response.status===429){
+      await sleep(Math.max(1,Number(data.parameters?.retry_after||2))*1000+250);
+      continue;
+    }
+    return data;
+  }
+  return {ok:false,description:'Telegram rate limit persisted after retries.'};
+}
+async function telegramSend(chatId,message){
+  return telegramRequest('sendMessage',{chat_id:chatId,text:message,disable_web_page_preview:true});
+}
+async function telegramSendPhoto(chatId,message,imageBuffer,imageMime,imageName){
+  const form=new FormData();
+  form.append('chat_id',String(chatId));
+  form.append('photo',new Blob([imageBuffer],{type:imageMime}),imageName||'broadcast-image');
+  if(message)form.append('caption',message.slice(0,1024));
+  const photoResult=await telegramRequest('sendPhoto',form,true);
+  if(!photoResult.ok)return photoResult;
+  if(message.length>1024){
+    const textResult=await telegramSend(chatId,message);
+    if(!textResult.ok)return textResult;
+  }
+  return photoResult;
+}
+app.post('/api/admin/broadcast',adminAuth,async(req,res)=>{
+  const message=String(req.body.message||'').trim();
+  const imageBase64=String(req.body.imageBase64||'');
+  const imageMime=String(req.body.imageMime||'');
+  const imageName=String(req.body.imageName||'broadcast-image');
+  if(!message&&!imageBase64)return res.status(400).json({error:'Enter a message or select an image.'});
+  if(message.length>4000)return res.status(400).json({error:'Message must be 1-4000 characters.'});
+  if(!BOT_TOKEN)return res.status(500).json({error:'BOT_TOKEN is missing.'});
+  let imageBuffer=null;
+  if(imageBase64){
+    if(!['image/jpeg','image/png','image/webp'].includes(imageMime))return res.status(400).json({error:'Only JPG, PNG or WEBP images are supported.'});
+    try{imageBuffer=Buffer.from(imageBase64,'base64')}catch{return res.status(400).json({error:'Invalid image upload.'})}
+    if(!imageBuffer.length||imageBuffer.length>9*1024*1024)return res.status(400).json({error:'Image must be smaller than 9 MB.'});
+  }
+  try{
+    const users=await pool.query('SELECT telegram_id FROM users WHERE banned=FALSE');
+    let sent=0,failed=0;
+    const errors=[];
+    for(const u of users.rows){
+      try{
+        const result=imageBuffer
+          ?await telegramSendPhoto(u.telegram_id,message,imageBuffer,imageMime,imageName)
+          :await telegramSend(u.telegram_id,message);
+        if(result.ok)sent++;
+        else{
+          failed++;
+          if(errors.length<5)errors.push(String(result.description||'Telegram send failed').slice(0,180));
+        }
+      }catch(error){
+        failed++;
+        if(errors.length<5)errors.push(String(error.message||error).slice(0,180));
+      }
+    }
+    await log('broadcast',{sent,failed,total:users.rowCount,withImage:!!imageBuffer,errors});
+    res.json({sent,failed,total:users.rowCount,errors});
+  }catch(error){
+    console.error('Broadcast failed:',error);
+    res.status(500).json({error:'Broadcast failed: '+String(error.message||error).slice(0,180)});
+  }
+});
 // Telegram bot polling: /start registers a user; Mini App link uses startapp deep links.
 let offset=0;async function botPoll(){if(!BOT_TOKEN)return;try{const r=await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?timeout=25&offset=${offset}`);const d=await r.json();if(d.ok)for(const u of d.result){offset=u.update_id+1;if(u.message?.text?.startsWith('/start')){const from=u.message.from;const payload=u.message.text.split(' ')[1]||'';const ref=payload.startsWith('ref_')?payload.slice(4):'';const existing=await pool.query('SELECT id FROM users WHERE telegram_id=$1',[String(from.id)]);if(!existing.rowCount){let referrer=null;if(ref){const rr=await pool.query('SELECT id FROM users WHERE public_id=$1',[ref]);if(rr.rowCount&&String(rr.rows[0].id)!==String(from.id))referrer=rr.rows[0].id}let publicId;do{publicId=randomId()}while((await pool.query('SELECT 1 FROM users WHERE public_id=$1',[publicId])).rowCount);await pool.query('INSERT INTO users(telegram_id,public_id,telegram_name,referrer_id) VALUES($1,$2,$3,$4)',[String(from.id),publicId,[from.first_name,from.last_name].filter(Boolean).join(' '),referrer])}const appLink=`https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=${ref?'ref_'+ref:''}`;await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chat_id:from.id,text:'Welcome to $SHIBA INU$! Open your earning app:',reply_markup:{inline_keyboard:[[{text:'🚀 Open SHIBA INU App',url:appLink}]]}})}).catch(()=>{});}}}catch(e){console.error('Bot polling:',e.message)}setTimeout(botPoll,1500)}
 app.use(express.static(path.join(__dirname)));
