@@ -15,7 +15,7 @@
     <div style="background:var(--light);color:var(--red);padding:12px 15px;border-radius:15px;font-size:23px;font-weight:900">+50</div>
   </div>
   <div class="note" style="margin-top:13px">NOTICE: Watch ads for a minimum of 12 seconds to receive your reward. Returning before 12 seconds means no reward.</div>
-  <button class="btn" id="watchRewardAdBtn" style="margin-top:14px">â–¶ WATCH ADS</button>
+  <button class="btn" id="watchRewardAdBtn" style="margin-top:14px">WATCH ADS</button>
   <div class="note" id="rewardAdStatus" style="text-align:center;margin-top:10px">Earn 50 SHIBA for every completed ad.</div>
 </div>
 </section>
@@ -56,7 +56,7 @@ function updateRewardCooldown(){
   const btn=$('watchRewardAdBtn'),status=$('rewardAdStatus');
   const left=Math.max(0,Math.ceil((rewardCooldownUntil-Date.now())/1000));
   if(left>0){btn.disabled=true;btn.textContent='PLEASE WAIT '+left+'s';status.textContent='Next ad available in '+left+' seconds.';}
-  else{btn.disabled=false;btn.textContent='â–¶ WATCH ADS';status.textContent='Earn 50 SHIBA for every completed ad.';if(rewardCooldownTimer){clearInterval(rewardCooldownTimer);rewardCooldownTimer=null;}}
+  else{btn.disabled=false;btn.textContent=' WATCH ADS';status.textContent='Earn 50 SHIBA for every completed ad.';if(rewardCooldownTimer){clearInterval(rewardCooldownTimer);rewardCooldownTimer=null;}}
 }
 async function watchRewardAd(){
   if(!state||rewardAdSession){toast('Please wait for the current ad check to finish.');return;}
