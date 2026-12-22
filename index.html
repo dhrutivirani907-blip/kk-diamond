@@ -54,23 +54,85 @@ let tapQueue=0,tapSending=false,tapFlushTimer=null;
 async function flushTaps(){if(tapSending||!tapQueue||!state)return;tapSending=true;const count=Math.min(5,tapQueue);tapQueue-=count;try{const d=await api('/api/tap','POST',{count});state=d.state;render();}catch(e){toast(e.message);tapQueue=0;}finally{tapSending=false;if(tapQueue)flushTaps();}}
 function tap(){if(!state||Number(state.taps)>=50)return;tapQueue++;$('tapCoin').classList.add('pop');setTimeout(()=>$('tapCoin').classList.remove('pop'),90);if(tapQueue>=5){if(tapFlushTimer)clearTimeout(tapFlushTimer);flushTaps();}else if(!tapSending&&!tapFlushTimer){tapFlushTimer=setTimeout(()=>{tapFlushTimer=null;flushTaps();},45);}}
 $('tapButton').addEventListener('click',tap);$('watchAdBtn').addEventListener('click',watchMonetagAd);
+let monetagAdSession=null;
 async function watchMonetagAd(){
- if(!state||Number(state.taps)<50){toast('Complete 50 taps first.');return;}
- try{
-   const session=await api('/api/monetag/start','POST',{});
-   const started=Date.now();
-   const adWindow=window.open('https://uplcm.com/4/12544735','_blank');
-   if(!adWindow){toast('Allow pop-ups to open the ad link. Tap progress was not reset.');return;}
-   toast('Ad opened. Return after watching for at least 15 seconds.');
-   const check=()=>{const elapsed=(Date.now()-started)/1000;if(elapsed<15){$('limitModal').classList.add('show');$('limitModal').querySelector('p').textContent='Watch minimum 15 seconds. Your tap progress was not reset.';return;}api('/api/monetag/complete','POST',{nonce:session.nonce}).then(d=>{state=d.state;state.completedAds=Number(state.completedAds||0)+1;render();toast('Ad completed. Tap progress reset.');}).catch(e=>toast(e.message));};
-   let done=false;const onFocus=()=>{if(done)return;done=true;window.removeEventListener('focus',onFocus);check();};window.addEventListener('focus',onFocus,{once:true});
-   setTimeout(()=>{if(!done&&document.visibilityState==='visible'){done=true;window.removeEventListener('focus',onFocus);check();}},16000);
- }catch(e){toast(e.message||'Ad could not be opened.');}
+  if(!state||Number(state.taps)<50){toast('Complete 50 taps first.');return;}
+  if(monetagAdSession){toast('Your previous ad check is still active.');return;}
+  try{
+    const session=await api('/api/monetag/start','POST',{});
+    const adWindow=window.open('https://uplcm.com/4/12544735','_blank');
+    if(!adWindow){toast('Allow pop-ups to open the ad link. Tap progress was not reset.');return;}
+    monetagAdSession={nonce:session.nonce,startedAt:Date.now(),wentBackground:false,handled:false};
+    toast('Ad opened. Return after watching for at least 12 seconds.');
+    const cleanup=()=>{
+      document.removeEventListener('visibilitychange',onVisibility);
+      window.removeEventListener('focus',onFocus);
+    };
+    const finish=async()=>{
+      const s=monetagAdSession;
+      if(!s||s.handled||!s.wentBackground)return;
+      s.handled=true;
+      cleanup();
+      const elapsed=(Date.now()-s.startedAt)/1000;
+      monetagAdSession=null;
+      if(elapsed<12){
+        $('limitModal').classList.add('show');
+        $('limitModal').querySelector('p').textContent='Watch minimum 12 seconds. Your tap progress was not reset. Please watch the ad again for at least 12 seconds.';
+        return;
+      }
+      try{
+        const d=await api('/api/monetag/complete','POST',{nonce:s.nonce});
+        state=d.state;state.completedAds=Number(state.completedAds||0)+1;render();
+        toast('Ad completed. Tap progress reset.');
+      }catch(e){toast(e.message||'Ad could not be verified. Your tap progress was not reset.');}
+    };
+    const onVisibility=()=>{
+      if(document.hidden){if(monetagAdSession)monetagAdSession.wentBackground=true;}
+      else if(monetagAdSession?.wentBackground)finish();
+    };
+    const onFocus=()=>{if(monetagAdSession?.wentBackground&&!document.hidden)finish();};
+    document.addEventListener('visibilitychange',onVisibility);
+    window.addEventListener('focus',onFocus);
+  }catch(e){toast(e.message||'Ad could not be opened.');}
 }
 let withdrawalUnlock=null,withdrawalTick=null;
 async function refreshWithdrawalUnlock(){try{const d=await api('/api/withdrawal-ads/status');withdrawalUnlock=d;const count=Number(d.progress)||0;$('withdrawAdsCount').textContent=count+'/10 ADS';$('withdrawAdsFill').style.width=(count*10)+'%';const unlocked=!!d.unlocked;$('withdrawUnlockStatus').textContent=unlocked?'UNLOCKED':'LOCKED';$('withdrawUnlockWatchBtn').disabled=unlocked;$('withdrawUnlockWatchBtn').textContent=unlocked?'WITHDRAWAL UNLOCKED':'WATCH ADS';$('withdrawUnlockTimer').style.display=unlocked?'block':'none';if(unlocked){if(withdrawalTick)clearInterval(withdrawalTick);const tick=()=>{const left=Math.max(0,new Date(d.unlockUntil).getTime()-Date.now());if(left<=0){clearInterval(withdrawalTick);refreshWithdrawalUnlock();return;}$('withdrawUnlockTimer').textContent='Withdrawal unlocked for '+Math.floor(left/3600000)+'h '+Math.floor(left%3600000/60000)+'m '+Math.floor(left%60000/1000)+'s';};tick();withdrawalTick=setInterval(tick,1000);}}catch(e){toast(e.message)}}
-$('withdrawUnlockWatchBtn').addEventListener('click',async()=>{const btn=$('withdrawUnlockWatchBtn');if(btn.disabled)return;if(!window.Adsgram){toast('AdsGram ad is unavailable.');return;}btn.disabled=true;try{const session=await api('/api/withdrawal-ads/start','POST',{});const started=Date.now();const controller=window.Adsgram.init({blockId:'67122'});const result=await controller.show();const elapsed=(Date.now()-started)/1000;if(!result||result.done===false||elapsed<10)throw new Error('Complete the ad to receive progress.');const d=await api('/api/withdrawal-ads/complete','POST',{nonce:session.nonce,duration:Math.floor(elapsed)});state=d.state||state;render();toast(d.unlocked?'10 ads completed! Withdrawal unlocked for 6 hours.':'Ad counted: '+d.progress+'/10');await refreshWithdrawalUnlock();}catch(e){toast(e.message||'Ad not completed.')}finally{btn.disabled=!!withdrawalUnlock?.unlocked;}});
-async function loadTasks(){try{let d=await api('/api/tasks');$('taskList').innerHTML=d.tasks.length?d.tasks.map(t=>{const joined=taskJoined(t.id);return `<div class="task"><div class="task-row"><div><b>${esc(t.name)}</b><br><small>Reward: ${Number(t.reward).toLocaleString()} SHIBA</small></div><span class="pill">+${Number(t.reward).toLocaleString()}</span></div><div class="task-row" style="margin-top:10px">${t.claimed?'<button class="btn" disabled>CLAIMED</button>':joined?`<button class="btn" onclick="claimTask('${t.id}')">CLAIM</button>`:`<button class="btn secondary" onclick="joinTask('${t.id}','${safeUrl(t.url)}')">JOIN</button>`}</div></div>`}).join(''):'<div class="panel muted">No tasks available yet.</div>'}catch(e){$('taskList').innerHTML='<div class="panel muted">Unable to load tasks: '+esc(e.message)+'</div>'}}
+$('withdrawUnlockWatchBtn').addEventListener('click',async()=>{
+  const btn=$('withdrawUnlockWatchBtn');
+  if(btn.disabled)return;
+  if(!window.Adsgram||typeof window.Adsgram.init!=='function'){toast('AdsGram SDK did not load. Please refresh and try again.');return;}
+  btn.disabled=true;
+  let session=null;
+  try{
+    session=await api('/api/withdrawal-ads/start','POST',{});
+    const started=Date.now();
+    const controller=window.Adsgram.init({blockId:'67122'});
+    const result=await controller.show();
+    const elapsed=(Date.now()-started)/1000;
+    if(!result||result.done===false||elapsed<12)throw new Error('Ad was not completed. Watch for at least 12 seconds and try again.');
+    const d=await api('/api/withdrawal-ads/complete','POST',{nonce:session.nonce,duration:Math.floor(elapsed)});
+    state=d.state||state;render();
+    toast(d.unlocked?'10 ads completed! Withdrawal unlocked for 6 hours.':'Ad counted: '+d.progress+'/10');
+    await refreshWithdrawalUnlock();
+  }catch(e){
+    const message=e?.message||'Ad not completed.';
+    toast(message.includes('404')?'AdsGram returned HTTP 404. Check that block ID 67122 is active and approved in your AdsGram dashboard.':message);
+  }finally{btn.disabled=!!withdrawalUnlock?.unlocked;}
+});
+async function loadTasks(){
+  const list=$('taskList');
+  list.innerHTML='<div class="panel muted">Loading tasks...</div>';
+  try{
+    const d=await api('/api/tasks');
+    const tasks=Array.isArray(d.tasks)?d.tasks:[];
+    list.innerHTML=tasks.length?tasks.map(t=>{
+      const joined=taskJoined(t.id);
+      return `<div class="task"><div class="task-row"><div><b>${esc(t.name)}</b><br><small>Reward: ${Number(t.reward).toLocaleString()} SHIBA</small></div><span class="pill">+${Number(t.reward).toLocaleString()}</span></div><div class="task-row" style="margin-top:10px">${t.claimed?'<button class="btn" disabled>CLAIMED</button>':joined?`<button class="btn" onclick="claimTask('${t.id}')">CLAIM</button>`:`<button class="btn secondary" onclick="joinTask('${t.id}','${safeUrl(t.url)}')">JOIN</button>`}</div></div>`;
+    }).join(''):'<div class="panel muted">No active tasks available. Please check again later.</div>';
+  }catch(e){
+    list.innerHTML='<div class="panel muted">Unable to load tasks: '+esc(e.message)+'<button class="btn secondary" style="margin-top:10px" onclick="loadTasks()">RETRY</button></div>';
+  }
+}
 async function claimTask(id){try{let d=await api('/api/tasks/'+id+'/claim','POST',{});if(!state)state={balance:0,taps:0,adRounds:0,cooldownUntil:null};state.balance=Number(d.balance)||0;render();toast('Task reward claimed!');loadTasks()}catch(e){toast(e.message)}}
 async function copyReferral(){try{await navigator.clipboard.writeText($('refLink').value);toast('Referral link copied')}catch(e){$('refLink').select();document.execCommand('copy');toast('Referral link copied')}}
 async function loadProfile(){
